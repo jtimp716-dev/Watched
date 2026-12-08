@@ -1,0 +1,76 @@
+name: tvOS IPA build smoke test
+on:
+  push:
+    paths:
+      - '.github/workflows/tvos-smoke.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Compile minimal native tvOS app
+        shell: bash
+        run: |
+          set -euxo pipefail
+          xcodebuild -version
+          SDK="$(xcrun --sdk appletvos --show-sdk-path)"
+          mkdir -p Payload/TVBuildTest.app
+          cat > main.m <<'EOF'
+          #import <UIKit/UIKit.h>
+          @interface AppDelegate : UIResponder <UIApplicationDelegate>
+          @property (strong, nonatomic) UIWindow *window;
+          @end
+          @implementation AppDelegate
+          - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)options {
+              self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+              UIViewController *vc = [UIViewController new];
+              vc.view.backgroundColor = UIColor.blackColor;
+              UILabel *label = [[UILabel alloc] initWithFrame:vc.view.bounds];
+              label.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              label.text = @"tvOS build test";
+              label.textColor = UIColor.whiteColor;
+              label.font = [UIFont systemFontOfSize:64];
+              label.textAlignment = NSTextAlignmentCenter;
+              [vc.view addSubview:label];
+              self.window.rootViewController = vc;
+              [self.window makeKeyAndVisible];
+              return YES;
+          }
+          @end
+          int main(int argc, char *argv[]) {
+              @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate.class)); }
+          }
+          EOF
+          xcrun --sdk appletvos clang -target arm64-apple-tvos17.0 -isysroot "$SDK" -fobjc-arc -framework UIKit -framework Foundation main.m -o Payload/TVBuildTest.app/TVBuildTest
+          cat > Payload/TVBuildTest.app/Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>dev.tvbuildtest.smoke</string>
+          <key>CFBundleExecutable</key><string>TVBuildTest</string>
+          <key>CFBundleName</key><string>TVBuildTest</string>
+          <key>CFBundleDisplayName</key><string>TV Build Test</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>MinimumOSVersion</key><string>17.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>AppleTVOS</string></array>
+          <key>UIDeviceFamily</key><array><integer>3</integer></array>
+          <key>LSRequiresIPhoneOS</key><true/>
+          </dict></plist>
+          EOF
+          plutil -lint Payload/TVBuildTest.app/Info.plist
+          file Payload/TVBuildTest.app/TVBuildTest
+          xcrun vtool -show-build Payload/TVBuildTest.app/TVBuildTest
+          codesign --force --sign - Payload/TVBuildTest.app
+          zip -qry TVBuildTest.ipa Payload
+          unzip -t TVBuildTest.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TVBuildTest
+          path: TVBuildTest.ipa
+          retention-days: 7

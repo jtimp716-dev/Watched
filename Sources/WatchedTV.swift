@@ -6,6 +6,18 @@ private let host = URL(string: "https://watched.cx/")!
 struct Session: Codable {
     let accessToken: String
     let refreshToken: String?
+    let expiresAt: Int64?
+    var expiration: Date? {
+        guard let raw = expiresAt, raw > 0 else { return nil }
+        let seconds = raw > 100_000_000_000 ? Double(raw) / 1000 : Double(raw)
+        return Date(timeIntervalSince1970: seconds)
+    }
+    func remainingSeconds(at date: Date = Date()) -> Int? {
+        guard let expiration else { return nil }
+        let value = expiration.timeIntervalSince(date)
+        guard value.isFinite, abs(value) < 100_000_000_000 else { return nil }
+        return Int(value)
+    }
 }
 struct PairCode: Decodable {
     let code: String
@@ -114,12 +126,15 @@ enum SecureSession {
     @Published var player: AVPlayer?
     private var pairTask: Task<Void, Never>?
     private var refreshTask: Task<Session, Error>?
+    private var lastRefreshSummary = "no refresh in this launch"
+    private var serverClockOffset: TimeInterval?
     func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [], body: [String: Any]? = nil, auth: Bool = true, retry: Bool = true) async throws -> Data {
         var components = URLComponents(url: host.appendingPathComponent("api/tvapp/v1/" + path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         var req = URLRequest(url: components.url!)
         req.httpMethod = method
         req.timeoutInterval = 25
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if auth, let session { req.setValue("Bearer " + session.accessToken, forHTTPHeaderField: "Authorization") }
         if auth, let profile { req.setValue(profile.id, forHTTPHeaderField: "X-Watched-Profile") }
@@ -127,6 +142,16 @@ enum SecureSession {
         let sentToken = auth ? session?.accessToken : nil
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if let http = response as? HTTPURLResponse,
+           let dateHeader = http.value(forHTTPHeaderField: "Date") {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+            if let serverDate = formatter.date(from: dateHeader) {
+                serverClockOffset = serverDate.timeIntervalSinceNow
+            }
+        }
         if status == 401, auth, retry, let sentToken, session != nil, path != "device/signout" {
             if session?.accessToken == sentToken {
                 try await refreshSession()
@@ -137,7 +162,9 @@ enum SecureSession {
             var endpoint = method + " " + path
             if path == "play" && status == 401 {
                 let reason = Self.authorizationReason(data)
-                endpoint += " [" + (profile == nil ? "no profile" : "profile selected") + "; " + (retry ? "initial" : "after retry") + "; " + reason + "]"
+                let expiry = session?.remainingSeconds().map { String($0) + "s remaining (device clock)" } ?? "expiry unknown"
+                let clock = serverClockOffset.map { abs($0) > 120 ? "clock differs from server" : "clock OK" } ?? "server clock unknown"
+                endpoint += " [" + reason + "; " + lastRefreshSummary + "; " + expiry + "; " + clock + "]"
             }
             throw ServiceError.http(status, endpoint)
         }
@@ -177,6 +204,7 @@ enum SecureSession {
             let response = try await decode(RefreshReply.self, "device/refresh", method: "POST", body: ["refreshToken": token], auth: false)
             try Task.checkCancellation()
             guard self.session?.accessToken == old.accessToken else { throw CancellationError() }
+            self.lastRefreshSummary = response.session.accessToken == old.accessToken ? "refresh returned same token" : "refresh returned new token"
             self.session = response.session
             SecureSession.save(response.session)
             return response.session
@@ -289,9 +317,17 @@ enum SecureSession {
                 if profiles.count == 1 { profile = profiles.first }
             }
             guard profile != nil else { throw ServiceError.missingProfile }
+            var refreshedBeforePlayback = false
+            if let remaining = session?.remainingSeconds(), remaining <= 60 {
+                try await refreshSession()
+                refreshedBeforePlayback = true
+            }
+            if refreshedBeforePlayback, let remaining = session?.remainingSeconds(), remaining <= 0 {
+                throw ServiceError.http(401, "Refreshed session already expired; sign out and relink, then verify the Apple TV clock")
+            }
             var body: [String: Any] = ["tmdbId":title.id,"mediaType":title.type]
             if let season { body["season"] = season }; if let episode { body["episode"] = episode }
-            let data = try await request("play", method:"POST", body:body)
+            let data = try await request("play", method:"POST", body:body, retry: !refreshedBeforePlayback)
             let root = try JSONSerialization.jsonObject(with:data)
             guard let url = mediaURL(root) else { throw ServiceError.noMedia }
             player = AVPlayer(url:url)
@@ -329,7 +365,7 @@ struct Root: View {
                 HStack {
                     Text("watched").font(.system(size:48,weight:.bold))
                     Spacer()
-                    Text("tvOS preview 0.4").foregroundStyle(.secondary)
+                    Text("tvOS preview 0.5").foregroundStyle(.secondary)
                     Button(m.session == nil ? "Sign In" : (m.profile?.name ?? "Choose Profile")) { section = m.session == nil ? "Account" : "Profiles" }
                         .buttonStyle(.borderedProminent)
                 }

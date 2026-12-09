@@ -1,0 +1,51 @@
+name: Build Watched tvOS preview
+on:
+  push:
+    paths:
+      - 'Sources/**'
+      - '.github/workflows/watched-tvos.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile SwiftUI app for Apple TV
+        shell: bash
+        run: |
+          set -euxo pipefail
+          SDK="$(xcrun --sdk appletvos --show-sdk-path)"
+          mkdir -p Payload/WatchedTV.app
+          xcrun --sdk appletvos swiftc -swift-version 5 -target arm64-apple-tvos17.0 -sdk "$SDK" -parse-as-library -O Sources/WatchedTV.swift -o Payload/WatchedTV.app/WatchedTV
+          cat > Payload/WatchedTV.app/Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>dev.watched.tvos.preview</string>
+          <key>CFBundleExecutable</key><string>WatchedTV</string>
+          <key>CFBundleName</key><string>WatchedTV</string>
+          <key>CFBundleDisplayName</key><string>Watched Preview</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+          <key>CFBundleShortVersionString</key><string>0.1</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>MinimumOSVersion</key><string>17.0</string>
+          <key>CFBundleSupportedPlatforms</key><array><string>AppleTVOS</string></array>
+          <key>UIDeviceFamily</key><array><integer>3</integer></array>
+          <key>LSRequiresIPhoneOS</key><true/>
+          </dict></plist>
+          EOF
+          plutil -lint Payload/WatchedTV.app/Info.plist
+          file Payload/WatchedTV.app/WatchedTV
+          xcrun vtool -show-build Payload/WatchedTV.app/WatchedTV
+          codesign --force --sign - Payload/WatchedTV.app
+          zip -qry Watched-tvOS-preview-0.1.ipa Payload
+          unzip -t Watched-tvOS-preview-0.1.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Watched-tvOS-preview-0.1
+          path: Watched-tvOS-preview-0.1.ipa
+          retention-days: 7

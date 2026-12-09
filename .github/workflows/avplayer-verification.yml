@@ -1,0 +1,96 @@
+name: AVPlayer independent verification
+on:
+  push:
+    paths:
+      - '.github/workflows/avplayer-verification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  player:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - name: Generate and play an original test clip
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/PlayerCheck.swift <<'SWIFT'
+          import Foundation
+          import AVFoundation
+          import CoreVideo
+          import CoreMedia
+
+          func require(_ ok: @autoclosure () -> Bool, _ description: String) {
+              if !ok() { fatalError("FAIL: " + description) }
+              print("PASS: " + description)
+          }
+
+          let url = URL(fileURLWithPath: "/tmp/WatchedPlaybackTest.mp4")
+          try? FileManager.default.removeItem(at: url)
+          let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+          let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+              AVVideoCodecKey: AVVideoCodecType.h264,
+              AVVideoWidthKey: 320, AVVideoHeightKey: 180
+          ])
+          let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input,
+              sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 320,
+                kCVPixelBufferHeightKey as String: 180,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+              ])
+          require(writer.canAdd(input), "H.264 writer supports test video")
+          writer.add(input)
+          require(writer.startWriting(), "writer started")
+          writer.startSession(atSourceTime: .zero)
+          for frame in 0..<90 {
+              let deadline = Date().addingTimeInterval(5)
+              while !input.isReadyForMoreMediaData && Date() < deadline {
+                  Thread.sleep(forTimeInterval: 0.01)
+              }
+              require(input.isReadyForMoreMediaData, "writer ready frame " + String(frame))
+              var buffer: CVPixelBuffer?
+              let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool!, &buffer)
+              require(status == kCVReturnSuccess && buffer != nil, "frame allocated")
+              let pixel = buffer!
+              CVPixelBufferLockBaseAddress(pixel, [])
+              if let address = CVPixelBufferGetBaseAddress(pixel) {
+                  memset(address, Int32(50 + frame % 90), CVPixelBufferGetBytesPerRow(pixel) * 180)
+              }
+              CVPixelBufferUnlockBaseAddress(pixel, [])
+              require(adaptor.append(pixel, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)), "frame encoded")
+          }
+          input.markAsFinished()
+          let done = DispatchSemaphore(value: 0)
+          writer.finishWriting { done.signal() }
+          require(done.wait(timeout: .now() + 20) == .success, "writer finished")
+          require(writer.status == .completed, "original MP4 created")
+
+          let item = AVPlayerItem(url: url)
+          let player = AVPlayer(playerItem: item)
+          let deadline = Date().addingTimeInterval(20)
+          while item.status == .unknown && Date() < deadline {
+              RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+          }
+          if let error = item.error { print("Player error: " + error.localizedDescription) }
+          require(item.status == .readyToPlay, "AVPlayer prepared generated H.264 MP4")
+          player.isMuted = true
+          player.play()
+          let playDeadline = Date().addingTimeInterval(10)
+          while player.currentTime().seconds < 1 && Date() < playDeadline {
+              RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+          }
+          require(player.currentTime().seconds >= 1, "AVPlayer playback time advanced one second")
+          player.pause()
+          print("Independent macOS AVFoundation smoke test complete. No external service or account used.")
+          SWIFT
+          swift /tmp/PlayerCheck.swift > /tmp/player-test.log 2>&1 || { tail -80 /tmp/player-test.log; exit 1; }
+          tail -10 /tmp/player-test.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: independent-player-test-log
+          path: /tmp/player-test.log
+          if-no-files-found: ignore
+          retention-days: 7

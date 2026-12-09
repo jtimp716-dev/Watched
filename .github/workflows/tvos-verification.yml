@@ -1,0 +1,115 @@
+name: Native tvOS verification
+on:
+  push:
+    paths:
+      - '.github/workflows/tvos-verification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  logic:
+    runs-on: macos-15-intel
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test existing source logic with synthetic data
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('Sources/WatchedTV.swift').read_text()
+          models=s[s.index('struct Session:'):s.index('struct Title:')]
+          reason=s[s.index('    private static func authorizationReason('):s.index('    func refreshSession()')]
+          media=s[s.index('    private func mediaURL('):s.index('@main struct WatchedTV:')]
+          media=media[:media.rfind('}')]
+          t='import Foundation\n'+models+'\nstruct Logic {\n'+reason.replace('private static func','static func',1)+media.replace('private func','func',1)+'\n}\n'
+          t+=r'''
+          func require(_ condition: @autoclosure () -> Bool, _ name: String) {
+              if !condition() { fatalError("FAIL: " + name) }
+              print("PASS: " + name)
+          }
+          let now = Date(timeIntervalSince1970: 1800000000)
+          let decoder = JSONDecoder()
+          let seconds = try decoder.decode(Session.self, from: Data(#"{"accessToken":"synthetic","refreshToken":"synthetic-refresh","expiresAt":1800003600}"#.utf8))
+          require(seconds.remainingSeconds(at: now) == 3600, "epoch seconds decoded")
+          let ms = try decoder.decode(Session.self, from: Data(#"{"accessToken":"synthetic","expiresAt":1800003600000}"#.utf8))
+          require(ms.remainingSeconds(at: now) == 3600, "epoch milliseconds decoded")
+          let legacy = try decoder.decode(Session.self, from: Data(#"{"accessToken":"synthetic"}"#.utf8))
+          require(legacy.remainingSeconds(at: now) == nil, "legacy session without expiry")
+          let reply = try decoder.decode(RefreshReply.self, from: Data(#"{"session":{"accessToken":"new-synthetic","refreshToken":"new-refresh","expiresAt":1800003600}}"#.utf8))
+          require(reply.session.accessToken != seconds.accessToken, "refresh response changes token")
+          let pair = try decoder.decode(PollReply.self, from: Data(#"{"status":"pending"}"#.utf8))
+          require(pair.session == nil, "pending pairing without session")
+          let denied = Logic.authorizationReason(Data(#"{"error":"playback session expired"}"#.utf8))
+          require(denied == "expired session", "current classification reproduces reported label")
+          let generic = Logic.authorizationReason(Data(#"{"error":"access token expired"}"#.utf8))
+          require(denied == generic, "known ambiguity: playback and access-token expiry conflated")
+          let logic = Logic()
+          require(logic.mediaURL(["streams":[["url":"https://example.invalid/video.m3u8?test=1"]]]) != nil, "standard nested HLS URL recognized")
+          require(logic.mediaURL(["url":"https://example.invalid/stream/123"]) == nil, "known gap: extensionless media URL rejected")
+          require(logic.mediaURL(["url":"http://example.invalid/video.m3u8"]) == nil, "insecure URL rejected")
+          require(logic.mediaURL(["url":"https://example.invalid/video.mpd"]) == nil, "DASH not accepted by native URL parser")
+          print("Logic regression checks complete; fixtures are synthetic, not Watched responses.")
+          '''
+          Path('/tmp/WatchedLogicCheck.swift').write_text(t)
+          PY
+          swift /tmp/WatchedLogicCheck.swift
+  simulator:
+    runs-on: macos-15-intel
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tvOS simulator SDK and installed runtimes
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun --sdk appletvsimulator --show-sdk-path
+          xcrun simctl list runtimes
+          xcrun simctl list devices available -j > /tmp/devices.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          d=json.loads(Path('/tmp/devices.json').read_text())
+          matches=[x for k, xs in d.get('devices',{}).items() if 'tvOS' in k for x in xs if x.get('isAvailable',False)]
+          Path('/tmp/tvos-device').write_text(matches[0]['udid'] if matches else '')
+          print('Available tvOS simulator:',matches[0]['name'] if matches else 'none')
+          PY
+      - name: Compile simulator application
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk appletvsimulator --show-sdk-path)"
+          mkdir -p /tmp/WatchedSim.app
+          xcrun --sdk appletvsimulator swiftc -swift-version 5 -target x86_64-apple-tvos17.0-simulator -sdk "$SDK" -parse-as-library Sources/WatchedTV.swift -o /tmp/WatchedSim.app/WatchedTV
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          info={'CFBundleIdentifier':'dev.watched.tvos.simtest','CFBundleExecutable':'WatchedTV','CFBundleName':'WatchedSim','CFBundlePackageType':'APPL','CFBundleVersion':'1','CFBundleShortVersionString':'0.5','MinimumOSVersion':'17.0','CFBundleSupportedPlatforms':['AppleTVSimulator'],'UIDeviceFamily':[3]}
+          Path('/tmp/WatchedSim.app/Info.plist').write_bytes(plistlib.dumps(info))
+          PY
+          codesign --force --sign - /tmp/WatchedSim.app
+          file /tmp/WatchedSim.app/WatchedTV
+      - name: Attempt unauthenticated simulator launch
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVICE="$(cat /tmp/tvos-device)"
+          if [ -z "$DEVICE" ]; then
+            echo "::warning::No installed tvOS simulator device; launch not tested."
+            exit 0
+          fi
+          xcrun simctl boot "$DEVICE" || true
+          xcrun simctl bootstatus "$DEVICE" -b
+          xcrun simctl install "$DEVICE" /tmp/WatchedSim.app
+          xcrun simctl launch "$DEVICE" dev.watched.tvos.simtest
+          sleep 5
+          xcrun simctl io "$DEVICE" screenshot /tmp/WatchedSim.png
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Watched-simulator-screenshot
+          path: /tmp/WatchedSim.png
+          if-no-files-found: ignore
+          retention-days: 7

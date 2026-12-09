@@ -98,6 +98,9 @@ enum SecureSession {
 @MainActor final class Model: ObservableObject {
     @Published var session = SecureSession.read()
     @Published var pairing: PairCode?
+    @Published var pairingBusy = false
+    @Published var pairingMessage = ""
+    private var pairingGeneration = UUID()
     @Published var profile: Profile?
     @Published var profiles: [Profile] = []
     @Published var rails: [Rail] = []
@@ -134,27 +137,64 @@ enum SecureSession {
         do { try await action() } catch is CancellationError {} catch { message = error.localizedDescription }
     }
     func startPair() {
-        pairTask?.cancel(); pairing = nil
+        pairTask?.cancel()
+        let generation = UUID()
+        pairingGeneration = generation
+        pairing = nil
+        pairingBusy = true
+        pairingMessage = "Requesting a linking code…"
         pairTask = Task {
-            await perform {
+            defer { if pairingGeneration == generation { pairingBusy = false } }
+            do {
                 let code = try await decode(PairCode.self, "device/code", method: "POST", auth: false)
+                try Task.checkCancellation()
+                guard pairingGeneration == generation else { return }
                 pairing = code
+                pairingMessage = "Waiting for you to authorize this Apple TV."
                 let end = Date().addingTimeInterval(Double(code.expiresIn ?? 300))
                 while Date() < end {
                     try await Task.sleep(nanoseconds: 3_000_000_000)
                     let reply = try await decode(PollReply.self, "device/poll", method: "POST", body: ["pollToken": code.pollToken], auth: false)
+                    try Task.checkCancellation()
+                    guard pairingGeneration == generation else { return }
                     if let new = reply.session {
-                        session = new; SecureSession.save(new); pairing = nil
-                        profiles = try await decode(Profiles.self, "profiles").profiles
+                        session = new
+                        SecureSession.save(new)
+                        pairing = nil
+                        pairingMessage = "Account linked successfully."
+                        do { profiles = try await decode(Profiles.self, "profiles").profiles }
+                        catch { pairingMessage = "Account linked. Profiles could not be loaded; try the Profiles menu." }
                         return
                     }
-                    if reply.status == "expired" { break }
+                    if reply.status.lowercased() == "expired" { break }
                 }
-                pairing = nil; message = "Link code expired. Request a new one."
+                pairing = nil
+                pairingMessage = "Link code expired. Select Sign In to request a new code."
+            } catch is CancellationError {
+                return
+            } catch {
+                guard pairingGeneration == generation else { return }
+                pairing = nil
+                if let decoding = error as? DecodingError {
+                    switch decoding {
+                    case .keyNotFound(let key, _): pairingMessage = "Linking response missing field: " + key.stringValue
+                    case .typeMismatch(_, let context), .valueNotFound(_, let context), .dataCorrupted(let context):
+                        pairingMessage = "Unexpected linking response at " + context.codingPath.map(\.stringValue).joined(separator: ".")
+                    @unknown default: pairingMessage = "Could not read the linking response."
+                    }
+                } else {
+                    pairingMessage = "Linking failed: " + error.localizedDescription
+                }
             }
         }
     }
-    func cancelPair() { pairTask?.cancel(); pairing = nil; busy = false }
+    func cancelPair() {
+        pairingGeneration = UUID()
+        pairTask?.cancel()
+        pairing = nil
+        pairingBusy = false
+        pairingMessage = ""
+    }
     func signOut() async {
         cancelPair()
         if session != nil { _ = try? await request("device/signout", method: "POST") }
@@ -215,7 +255,9 @@ struct Root: View {
                 HStack {
                     Text("watched").font(.system(size:48,weight:.bold))
                     Spacer()
-                    Text("tvOS preview 0.1").foregroundStyle(.secondary)
+                    Text("tvOS preview 0.2").foregroundStyle(.secondary)
+                    Button(m.session == nil ? "Sign In" : "Account") { section = "Account" }
+                        .buttonStyle(.borderedProminent)
                 }
                 ScrollView(.horizontal) {
                     HStack(spacing:16) {
@@ -231,16 +273,10 @@ struct Root: View {
                     VStack(alignment:.leading,spacing:30) {
                         switch section {
                         case "Account":
-                            if m.session == nil {
-                                Text("Link your Watched account").font(.title)
-                                if let p = m.pairing {
-                                    Text("On your phone or PC, visit watched.cx/link")
-                                    Text(p.code).font(.system(size:90,weight:.bold,design:.monospaced))
-                                    Button("Cancel") { m.cancelPair() }
-                                } else { Button("Get link code") { m.startPair() } }
-                            } else { Text("Account linked"); Button("Sign out") { Task { await m.signOut() } } }
+                            AccountPanel()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         case "Profiles":
-                            if m.session == nil { Button("Link account") { section = "Account" } }
+                            if m.session == nil { AccountPanel() }
                             ForEach(m.profiles) { p in Button(p.name + (p.id == m.profile?.id ? " ✓" : "")) { m.profile = p; section = "Home" } }
                         case "Search":
                             HStack { TextField("Search movies and shows",text:$query).onSubmit { Task { await m.search(query) } }; Button("Search") { Task { await m.search(query) } } }
@@ -303,6 +339,44 @@ struct Root: View {
         RoundedRectangle(cornerRadius:10).fill(.gray.opacity(0.3)).overlay(Image(systemName:"film").font(.title))
     }.frame(width:width,height:height).clipped()
 }
+struct AccountPanel: View {
+    @EnvironmentObject var m: Model
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            if m.session == nil {
+                Text("Sign in to Watched").font(.title.bold())
+                Text("Use your existing Watched account. Authorize this Apple TV on your phone or computer.")
+                    .font(.callout)
+                if let p = m.pairing {
+                    Text("Visit watched.cx/link and enter this code")
+                    Text(p.code).font(.system(size: 86, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.cyan)
+                    Button("Cancel linking") { m.cancelPair() }.buttonStyle(.bordered)
+                } else {
+                    Button(m.pairingBusy ? "Requesting code…" : "Sign In / Get Link Code") {
+                        m.startPair()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(m.pairingBusy)
+                    if m.pairingBusy {
+                        Button("Cancel") { m.cancelPair() }.buttonStyle(.bordered)
+                    }
+                }
+            } else {
+                Text("Account linked").font(.title.bold())
+                if let p = m.profile { Text("Profile: " + p.name) }
+                Text("If playback still requests sign-in, sign out and link again.").font(.callout)
+                Button("Sign Out") { Task { await m.signOut() } }.buttonStyle(.borderedProminent)
+            }
+            if m.pairingBusy { ProgressView() }
+            if !m.pairingMessage.isEmpty {
+                Text(m.pairingMessage).font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .padding(28)
+        .focusSection()
+    }
+}
 struct TitleScreen: View {
     @EnvironmentObject var m:Model
     let item:Title
@@ -318,11 +392,15 @@ struct TitleScreen: View {
                     VStack(alignment:.leading,spacing:20) {
                         Text(item.title).font(.largeTitle.bold())
                         Text(detail?.title.overview ?? item.overview ?? "")
-                        if item.type == "movie" { Button("Play") { Task { await m.play(item) } } }
+                        if m.session == nil {
+                            AccountPanel()
+                        } else if item.type == "movie" {
+                            Button("Play") { Task { await m.play(item) } }
+                        }
                         if let seasons = detail?.seasons {
                             HStack { ForEach(seasons) { s in Button(s.name ?? "Season \(s.number)") { chosen = s.number; Task { await load(s.number) } } } }
                         }
-                        ForEach(episodes) { ep in Button("Episode \(ep.number)  " + (ep.title ?? "")) { Task { await m.play(item,season:chosen,episode:ep.number) } } }
+                        if m.session != nil { ForEach(episodes) { ep in Button("Episode \(ep.number)  " + (ep.title ?? "")) { Task { await m.play(item,season:chosen,episode:ep.number) } } } }
                         if !error.isEmpty { Text(error).foregroundStyle(.orange) }
                         if !m.message.isEmpty { Text(m.message).foregroundStyle(.orange) }
                     }
@@ -345,6 +423,7 @@ struct ChannelScreen:View {
     @State var error = ""
     var body:some View {
         VStack(spacing:24) {
+            if m.session == nil { AccountPanel() }
             Text(ch.name).font(.largeTitle)
             artwork(ch.logo,width:300,height:150)
             Text(ch.category ?? "")

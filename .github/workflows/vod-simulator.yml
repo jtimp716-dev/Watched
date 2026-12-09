@@ -17,7 +17,60 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/VODTest.app
-          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=640x360:rate=30 -t 12 -c:v libx264 -pix_fmt yuv420p -movflags +faststart /tmp/VODTest.app/fixture.mp4
+          cat > /tmp/GenerateVOD.swift <<'SWIFT'
+          import Foundation
+          import AVFoundation
+          import CoreVideo
+          import CoreMedia
+
+          func require(_ ok: @autoclosure () -> Bool, _ description: String) {
+              if !ok() { fatalError("FAIL: " + description) }
+              print("PASS: " + description)
+          }
+
+          let url = URL(fileURLWithPath: "/tmp/VODTest.app/fixture.mp4")
+          try? FileManager.default.removeItem(at: url)
+          let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+          let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+              AVVideoCodecKey: AVVideoCodecType.h264,
+              AVVideoWidthKey: 320, AVVideoHeightKey: 180
+          ])
+          let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input,
+              sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 320,
+                kCVPixelBufferHeightKey as String: 180,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+              ])
+          require(writer.canAdd(input), "H.264 writer supports test video")
+          writer.add(input)
+          require(writer.startWriting(), "writer started")
+          writer.startSession(atSourceTime: .zero)
+          for frame in 0..<360 {
+              let deadline = Date().addingTimeInterval(5)
+              while !input.isReadyForMoreMediaData && Date() < deadline {
+                  Thread.sleep(forTimeInterval: 0.01)
+              }
+              require(input.isReadyForMoreMediaData, "writer ready frame " + String(frame))
+              var buffer: CVPixelBuffer?
+              let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, adaptor.pixelBufferPool!, &buffer)
+              require(status == kCVReturnSuccess && buffer != nil, "frame allocated")
+              let pixel = buffer!
+              CVPixelBufferLockBaseAddress(pixel, [])
+              if let address = CVPixelBufferGetBaseAddress(pixel) {
+                  memset(address, Int32(50 + frame % 90), CVPixelBufferGetBytesPerRow(pixel) * 180)
+              }
+              CVPixelBufferUnlockBaseAddress(pixel, [])
+              require(adaptor.append(pixel, withPresentationTime: CMTime(value: Int64(frame), timescale: 30)), "frame encoded")
+          }
+          input.markAsFinished()
+          let done = DispatchSemaphore(value: 0)
+          writer.finishWriting { done.signal() }
+          require(done.wait(timeout: .now() + 20) == .success, "writer finished")
+          require(writer.status == .completed, "original MP4 created")
+          SWIFT
+          swift /tmp/GenerateVOD.swift > /tmp/vod-generator.log 2>&1 || { tail -60 /tmp/vod-generator.log; exit 1; }
+          tail -5 /tmp/vod-generator.log
           python3 - <<'PY'
           from pathlib import Path
           import plistlib

@@ -65,11 +65,12 @@ struct ContinueItem: Decodable {
 struct ContinueReply: Decodable { let items: [ContinueItem] }
 
 enum ServiceError: LocalizedError {
-    case http(Int, String), missingSession, noMedia
+    case http(Int, String), missingSession, missingProfile, noMedia
     var errorDescription: String? {
         switch self {
         case .http(let code, let endpoint): return "\(endpoint): HTTP \(code)."
         case .missingSession: return "Link your account first."
+        case .missingProfile: return "Select a profile under Profiles before playback."
         case .noMedia: return "No directly playable tvOS-compatible HTTPS media URL was returned."
         }
     }
@@ -123,16 +124,46 @@ enum SecureSession {
         if auth, let session { req.setValue("Bearer " + session.accessToken, forHTTPHeaderField: "Authorization") }
         if auth, let profile { req.setValue(profile.id, forHTTPHeaderField: "X-Watched-Profile") }
         if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body); req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        let sentToken = auth ? session?.accessToken : nil
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 401, auth, retry, let old = session, path != "device/signout" {
-            if session?.accessToken == old.accessToken {
+        if status == 401, auth, retry, let sentToken, session != nil, path != "device/signout" {
+            if session?.accessToken == sentToken {
                 try await refreshSession()
             }
             return try await request(path, method: method, query: query, body: body, auth: auth, retry: false)
         }
-        guard (200..<300).contains(status) else { throw ServiceError.http(status, method + " " + path) }
+        guard (200..<300).contains(status) else {
+            var endpoint = method + " " + path
+            if path == "play" && status == 401 {
+                let reason = Self.authorizationReason(data)
+                endpoint += " [" + (profile == nil ? "no profile" : "profile selected") + "; " + (retry ? "initial" : "after retry") + "; " + reason + "]"
+            }
+            throw ServiceError.http(status, endpoint)
+        }
         return data
+    }
+    private static func authorizationReason(_ data: Data) -> String {
+        var values: [String] = []
+        if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            for key in ["error", "code", "message", "detail", "reason"] {
+                if let str = obj[key] as? String { values.append(str) }
+                if let nested = obj[key] as? [String: Any] {
+                    for name in ["code", "message", "reason"] {
+                        if let str = nested[name] as? String { values.append(str) }
+                    }
+                }
+            }
+        }
+        let reason = values.joined(separator: " ").lowercased()
+        if reason.contains("expired") { return "expired session" }
+        if reason.contains("invalid_token") || reason.contains("invalid token") { return "invalid token" }
+        if reason.contains("profile") { return "profile authorization" }
+        if reason.contains("subscription") || reason.contains("entitlement") { return "subscription or entitlement required" }
+        if reason.contains("device") || reason.contains("client") || reason.contains("platform") { return "device or client authorization" }
+        if reason.contains("scope") || reason.contains("permission") { return "permission or scope required" }
+        if reason.contains("token") || reason.contains("session") { return "token or session rejected" }
+        return "server reason unavailable"
     }
     func refreshSession() async throws {
         if let pending = refreshTask {
@@ -253,6 +284,11 @@ enum SecureSession {
     func play(_ title: Title, season: Int? = nil, episode: Int? = nil) async {
         await perform {
             guard session != nil else { throw ServiceError.missingSession }
+            if profile == nil {
+                profiles = try await decode(Profiles.self, "profiles").profiles
+                if profiles.count == 1 { profile = profiles.first }
+            }
+            guard profile != nil else { throw ServiceError.missingProfile }
             var body: [String: Any] = ["tmdbId":title.id,"mediaType":title.type]
             if let season { body["season"] = season }; if let episode { body["episode"] = episode }
             let data = try await request("play", method:"POST", body:body)
@@ -293,7 +329,7 @@ struct Root: View {
                 HStack {
                     Text("watched").font(.system(size:48,weight:.bold))
                     Spacer()
-                    Text("tvOS preview 0.3").foregroundStyle(.secondary)
+                    Text("tvOS preview 0.4").foregroundStyle(.secondary)
                     Button(m.session == nil ? "Sign In" : (m.profile?.name ?? "Choose Profile")) { section = m.session == nil ? "Account" : "Profiles" }
                         .buttonStyle(.borderedProminent)
                 }

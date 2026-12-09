@@ -65,10 +65,10 @@ struct ContinueItem: Decodable {
 struct ContinueReply: Decodable { let items: [ContinueItem] }
 
 enum ServiceError: LocalizedError {
-    case http(Int), missingSession, noMedia
+    case http(Int, String), missingSession, noMedia
     var errorDescription: String? {
         switch self {
-        case .http(let code): return "Service returned HTTP \(code)."
+        case .http(let code, let endpoint): return "\(endpoint): HTTP \(code)."
         case .missingSession: return "Link your account first."
         case .noMedia: return "No directly playable tvOS-compatible HTTPS media URL was returned."
         }
@@ -112,7 +112,8 @@ enum SecureSession {
     @Published var busy = false
     @Published var player: AVPlayer?
     private var pairTask: Task<Void, Never>?
-    func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [], body: [String: Any]? = nil, auth: Bool = true) async throws -> Data {
+    private var refreshTask: Task<Session, Error>?
+    func request(_ path: String, method: String = "GET", query: [URLQueryItem] = [], body: [String: Any]? = nil, auth: Bool = true, retry: Bool = true) async throws -> Data {
         var components = URLComponents(url: host.appendingPathComponent("api/tvapp/v1/" + path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty { components.queryItems = query }
         var req = URLRequest(url: components.url!)
@@ -124,8 +125,34 @@ enum SecureSession {
         if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body); req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(status) else { throw ServiceError.http(status) }
+        if status == 401, auth, retry, let old = session, path != "device/signout" {
+            if session?.accessToken == old.accessToken {
+                try await refreshSession()
+            }
+            return try await request(path, method: method, query: query, body: body, auth: auth, retry: false)
+        }
+        guard (200..<300).contains(status) else { throw ServiceError.http(status, method + " " + path) }
         return data
+    }
+    func refreshSession() async throws {
+        if let pending = refreshTask {
+            _ = try await pending.value
+            return
+        }
+        guard let old = session, let token = old.refreshToken, !token.isEmpty else {
+            throw ServiceError.http(401, "Session has no refresh token; sign out and link again")
+        }
+        let task = Task<Session, Error> {
+            let response = try await decode(RefreshReply.self, "device/refresh", method: "POST", body: ["refreshToken": token], auth: false)
+            try Task.checkCancellation()
+            guard self.session?.accessToken == old.accessToken else { throw CancellationError() }
+            self.session = response.session
+            SecureSession.save(response.session)
+            return response.session
+        }
+        refreshTask = task
+        defer { refreshTask = nil }
+        _ = try await task.value
     }
     func decode<T: Decodable>(_ type: T.Type, _ path: String, method: String = "GET", query: [URLQueryItem] = [], body: [String: Any]? = nil, auth: Bool = true) async throws -> T {
         let data = try await request(path, method: method, query: query, body: body, auth: auth)
@@ -162,8 +189,13 @@ enum SecureSession {
                         SecureSession.save(new)
                         pairing = nil
                         pairingMessage = "Account linked successfully."
-                        do { profiles = try await decode(Profiles.self, "profiles").profiles }
-                        catch { pairingMessage = "Account linked. Profiles could not be loaded; try the Profiles menu." }
+                        do {
+                            profiles = try await decode(Profiles.self, "profiles").profiles
+                            if profiles.count == 1 { profile = profiles.first }
+                            if profiles.count > 1 { pairingMessage = "Account linked. Select your profile in Profiles." }
+                        } catch {
+                            pairingMessage = "Account linked, but profiles failed: " + error.localizedDescription
+                        }
                         return
                     }
                     if reply.status.lowercased() == "expired" { break }
@@ -197,6 +229,7 @@ enum SecureSession {
     }
     func signOut() async {
         cancelPair()
+        refreshTask?.cancel()
         if session != nil { _ = try? await request("device/signout", method: "POST") }
         session = nil; SecureSession.save(nil); profile = nil; profiles = []; rails = []; library = []; recent = []; channels = []
     }
@@ -207,7 +240,12 @@ enum SecureSession {
             if rails.isEmpty { message = "No catalog rows were returned." }
         }
     }
-    func loadProfiles() async { await perform { profiles = try await decode(Profiles.self, "profiles").profiles } }
+    func loadProfiles() async {
+        await perform {
+            profiles = try await decode(Profiles.self, "profiles").profiles
+            if profiles.count == 1 { profile = profiles.first }
+        }
+    }
     func loadLive() async { await perform { channels = try await decode(Live.self, "live").channels } }
     func search(_ query: String) async { await perform { results = try await decode(SearchReply.self, "search", query: [URLQueryItem(name:"q",value:query)]).items } }
     func loadLibrary() async { await perform { library = try await decode(LibraryReply.self, "library").items.map(\.title) } }
@@ -255,8 +293,8 @@ struct Root: View {
                 HStack {
                     Text("watched").font(.system(size:48,weight:.bold))
                     Spacer()
-                    Text("tvOS preview 0.2").foregroundStyle(.secondary)
-                    Button(m.session == nil ? "Sign In" : "Account") { section = "Account" }
+                    Text("tvOS preview 0.3").foregroundStyle(.secondary)
+                    Button(m.session == nil ? "Sign In" : (m.profile?.name ?? "Choose Profile")) { section = m.session == nil ? "Account" : "Profiles" }
                         .buttonStyle(.borderedProminent)
                 }
                 ScrollView(.horizontal) {
@@ -293,6 +331,7 @@ struct Root: View {
                     }.padding(18)
                 }
             }.padding(48)
+            .task { if m.session != nil { await m.loadProfiles() } }
             .task(id: section) {
                 switch section {
                 case "Home": await m.loadHome()
@@ -365,6 +404,10 @@ struct AccountPanel: View {
             } else {
                 Text("Account linked").font(.title.bold())
                 if let p = m.profile { Text("Profile: " + p.name) }
+                else { Text("Select your profile before playback.") }
+                ForEach(m.profiles) { p in Button(p.name) { m.profile = p }.buttonStyle(.bordered) }
+                Button("Reload profiles") { Task { await m.loadProfiles() } }.buttonStyle(.bordered)
+                if !m.message.isEmpty { Text(m.message).foregroundStyle(.orange) }
                 Text("If playback still requests sign-in, sign out and link again.").font(.callout)
                 Button("Sign Out") { Task { await m.signOut() } }.buttonStyle(.borderedProminent)
             }
